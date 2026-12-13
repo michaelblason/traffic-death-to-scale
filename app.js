@@ -6,10 +6,17 @@
   const SHORT = window.innerHeight < 560;
   const ROWS = SHORT ? 7 : 10;
   const CELL = SHORT ? 34 : 46;
-  const CHUNK = 300;
   const MIN_LABEL_W = 170;
   // phones render at 1x to keep canvas memory manageable
   const DPR = window.innerWidth < 700 ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+
+  // Canvas raster is the expensive part: cap each canvas near 3 megapixels so no
+  // canvas approaches the per-canvas limits browsers enforce (Safari caps at 16.7M)
+  // and redrawing one stays cheap.
+  const CHUNK = Math.max(12, Math.min(60, Math.floor(3e6 / (CELL * ROWS * CELL * DPR * DPR))));
+  // Only canvases this close to the viewport keep a backing store.
+  const AHEAD_VW = 1.5;
+  const KEEP_VW = 3;
 
   const ICON_SRC = "icon.png";
   const BBOX = { x: 162, y: 13, w: 188, h: 486 }; // trimmed alpha box (512 basis)
@@ -113,6 +120,8 @@
     }
   }
 
+  const chunks = [];
+
   function addCanvases(parent, part) {
     const cols = segCols(part.n);
     for (let c0 = 0; c0 < cols; c0 += CHUNK) {
@@ -120,13 +129,86 @@
       const canvas = document.createElement("canvas");
       canvas.style.width = cw * CELL + "px";
       canvas.style.height = ROWS * CELL + "px";
-      canvas.width = Math.round(cw * CELL * DPR);
-      canvas.height = Math.round(ROWS * CELL * DPR);
-      const ctx = canvas.getContext("2d");
-      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-      drawSegment(ctx, part, c0, cw);
+      canvas.width = 0;
+      canvas.height = 0;
       parent.appendChild(canvas);
+      chunks.push({ canvas, part, startCol: c0, cols: cw, x: 0, w: cw * CELL });
     }
+  }
+
+  // ---- lazy raster: only canvases near the viewport hold pixels -------------
+
+  function drawChunk(c) {
+    if (c.canvas.width) return;
+    c.canvas.width = Math.round(c.cols * CELL * DPR);
+    c.canvas.height = Math.round(ROWS * CELL * DPR);
+    const ctx = c.canvas.getContext("2d");
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    drawSegment(ctx, c.part, c.startCol, c.cols);
+  }
+
+  function releaseChunk(c) {
+    if (!c.canvas.width && !c.canvas.height) return;
+    c.canvas.width = 0;
+    c.canvas.height = 0;
+  }
+
+  // Canvas positions are fixed by the layout, so measure them once (and on resize).
+  let measured = false;
+
+  function measure() {
+    const sx = window.scrollX;
+    chunks.forEach((c) => {
+      c.x = c.canvas.getBoundingClientRect().left + sx;
+    });
+    measured = true;
+  }
+
+  let paintQueued = false;
+
+  function queuePaint() {
+    if (paintQueued) return;
+    paintQueued = true;
+    requestAnimationFrame(paint);
+  }
+
+  const inView = (c, sx, vw) => c.x + c.w > sx && c.x < sx + vw;
+
+  // Called from the scroll handler so the frame the browser is about to show
+  // already has pixels; prefetching and releasing happen a frame later.
+  function paintVisible() {
+    if (!measured) measure();
+    const sx = window.scrollX;
+    const vw = window.innerWidth;
+    chunks.forEach((c) => {
+      if (!c.canvas.width && inView(c, sx, vw)) drawChunk(c);
+    });
+  }
+
+  function paint() {
+    paintQueued = false;
+    if (!measured) measure();
+    const sx = window.scrollX;
+    const vw = window.innerWidth;
+    const keep = vw * KEEP_VW;
+    const ahead = vw * AHEAD_VW;
+
+    const upcoming = [];
+    chunks.forEach((c) => {
+      if (c.canvas.width) {
+        if (c.x + c.w < sx - keep || c.x > sx + vw + keep) releaseChunk(c);
+      } else if (inView(c, sx, vw)) {
+        drawChunk(c);
+      } else if (c.x >= sx + vw && c.x < sx + vw + ahead) {
+        upcoming.push(c);
+      }
+    });
+
+    // Prefetch just ahead of the viewport without blowing the frame budget.
+    const t0 = performance.now();
+    let i = 0;
+    while (i < upcoming.length && performance.now() - t0 < 8) drawChunk(upcoming[i++]);
+    if (i < upcoming.length) queuePaint();
   }
 
   function estRowWidth(parts, showCount) {
@@ -361,18 +443,25 @@
     onScroll();
   }
 
+  function paintStart() {
+    measure();
+    paint();
+    window.addEventListener("scroll", () => { paintVisible(); queuePaint(); }, { passive: true });
+    window.addEventListener("resize", () => { measure(); paintVisible(); queuePaint(); });
+  }
+
   function boot() {
     if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+    buildAttrPanel();
+    buildTitleScreen();
+    render();
+    setupInteraction();
+    setupAttribution();
+
+    // Draw nothing until the sprite is ready, but let the page paint first.
     const img = new Image();
-    const done = () => {
-      buildAttrPanel();
-      buildTitleScreen();
-      render();
-      setupInteraction();
-      setupAttribution();
-    };
-    img.onload = () => { ICON = img; done(); };
-    img.onerror = () => { ICON = null; done(); };
+    img.onload = () => { ICON = img; paintStart(); };
+    img.onerror = () => { ICON = null; paintStart(); };
     img.src = ICON_SRC;
   }
 
