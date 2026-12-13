@@ -237,8 +237,12 @@
     block.className = "block";
     const showCount = scene.parts.length > 1;
     const single = scene.parts.length === 1; // single-category: colored, no legend
-    // multi-category: order sections smallest -> largest
-    const parts = single ? scene.parts : [...scene.parts].sort((a, b) => a.n - b.n);
+    // multi-category: order sections smallest -> largest, with residual "Other"
+    // buckets always trailing so they never break up the named categories
+    const isOther = (p) => /^other\b/i.test(p.label);
+    const parts = single
+      ? scene.parts
+      : [...scene.parts].sort((a, b) => (isOther(a) ? 1 : 0) - (isOther(b) ? 1 : 0) || a.n - b.n);
 
     const groups = [];
     let cur = null;
